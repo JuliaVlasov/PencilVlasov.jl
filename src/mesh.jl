@@ -84,6 +84,66 @@ end
 
 Base.size(m::Mesh) = (m.nx1, m.nx2, m.nx3, m.nx4)
 
+"""
+    Mesh3V(nx, ny, nvx, nvy, nvz; x=(0, 4pi), y=(0, 4pi),
+           vx=(-6, 6), vy=(-6, 6), vz=(-6, 6))
+
+Periodic, endpoint-excluding uniform grid for a 2D3V Vlasov-Maxwell model.
+All three velocity directions are periodic for transport and should be wide
+enough that the distribution is negligible at their boundaries.
+"""
+struct Mesh3V
+    nx::Int
+    ny::Int
+    nvx::Int
+    nvy::Int
+    nvz::Int
+    x::Vector{Float64}
+    y::Vector{Float64}
+    vx::Vector{Float64}
+    vy::Vector{Float64}
+    vz::Vector{Float64}
+    dx::Float64
+    dy::Float64
+    dvx::Float64
+    dvy::Float64
+    dvz::Float64
+    xmin::Float64
+    xmax::Float64
+    ymin::Float64
+    ymax::Float64
+    vxmin::Float64
+    vxmax::Float64
+    vymin::Float64
+    vymax::Float64
+    vzmin::Float64
+    vzmax::Float64
+    function Mesh3V(nx::Integer, ny::Integer, nvx::Integer, nvy::Integer, nvz::Integer;
+                    x=(0, 4π), y=(0, 4π), vx=(-6, 6), vy=(-6, 6), vz=(-6, 6))
+        nx >= 2 && ny >= 2 ||
+            throw(ArgumentError("spatial mesh dimensions must have at least two points"))
+        all(n -> n >= 3, (nvx, nvy, nvz)) ||
+            throw(ArgumentError("semi-Lagrangian velocity dimensions must have at least three points"))
+        for bounds in (x, y, vx, vy, vz)
+            length(bounds) == 2 && all(isfinite, bounds) && bounds[1] < bounds[2] ||
+                throw(ArgumentError("domain bounds must be finite increasing pairs"))
+        end
+        xmin, xmax = Float64.(x)
+        ymin, ymax = Float64.(y)
+        vxmin, vxmax = Float64.(vx)
+        vymin, vymax = Float64.(vy)
+        vzmin, vzmax = Float64.(vz)
+        grid(lo, hi, n) = collect(LinRange(lo, hi, n + 1)[1:end-1])
+        new(nx, ny, nvx, nvy, nvz, grid(xmin, xmax, nx), grid(ymin, ymax, ny),
+            grid(vxmin, vxmax, nvx), grid(vymin, vymax, nvy), grid(vzmin, vzmax, nvz),
+            (xmax - xmin) / nx, (ymax - ymin) / ny,
+            (vxmax - vxmin) / nvx, (vymax - vymin) / nvy, (vzmax - vzmin) / nvz,
+            xmin, xmax, ymin, ymax, vxmin, vxmax, vymin, vymax, vzmin, vzmax)
+    end
+end
+
+Base.size(m::Mesh3V) = (m.nx, m.ny, m.nvx, m.nvy, m.nvz)
+
 function wavenumbers(n, lo, hi; derivative=false)
     k = collect(fftfreq(n, 2π * n / (hi - lo)))
     # Freeze the unpaired even-grid Nyquist mode to preserve Hermitian symmetry.

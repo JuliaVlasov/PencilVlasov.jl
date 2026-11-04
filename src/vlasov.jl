@@ -13,7 +13,7 @@ only spatial OR velocity axes are ever transformed.
 The shared slab topology supports at most `min(nx, ny, nvy)` ranks, including
 uneven partitions. Use `global_view(s.fn)` for local data with global indices.
 """
-mutable struct Vlasov{A,X,IX,V,IV,P,TX,TV}
+mutable struct Vlasov{A,X,IX,V,IV,P,TX,TV,C}
     mesh::Mesh
     comm::MPI.Comm
     fn::A
@@ -25,6 +25,7 @@ mutable struct Vlasov{A,X,IX,V,IV,P,TX,TV}
     poisson::P
     to_velocity::TX
     to_spatial::TV
+    interpolation_caches::C
     kx::Vector{Float64}
     ky::Vector{Float64}
     kvx::Vector{Float64}
@@ -51,9 +52,16 @@ function Vlasov(mesh::Mesh; comm=MPI.COMM_WORLD, kwargs...)
         error("density and phase-space field layouts do not match")
     tx = PencilArrays.Transpositions.Transposition(ft, fn)
     tv = PencilArrays.Transpositions.Transposition(fn, ft)
+    periodic_cache(axis, upper) = length(axis) < 3 ? nothing :
+        FastInterpolations.CubicSplineCache(vcat(axis, upper);
+                                            bc=FastInterpolations.PeriodicBC())
+    interpolation_caches = (periodic_cache(mesh.x1, mesh.x1max),
+                            periodic_cache(mesh.x2, mesh.x2max),
+                            periodic_cache(mesh.x3, mesh.x3max),
+                            periodic_cache(mesh.x4, mesh.x4max))
     fill!(fn, 0)
     fill!(ft, 0)
-    Vlasov(mesh, comm, fn, ft, sx, ix, sv, iv, field, tx, tv,
+    Vlasov(mesh, comm, fn, ft, sx, ix, sv, iv, field, tx, tv, interpolation_caches,
            wavenumbers(mesh.nx1, mesh.x1min, mesh.x1max; derivative=true),
            wavenumbers(mesh.nx2, mesh.x2min, mesh.x2max; derivative=true),
            wavenumbers(mesh.nx3, mesh.x3min, mesh.x3max; derivative=true),
@@ -110,9 +118,67 @@ function check_dt(dt::Real)
     isfinite(dt) || throw(ArgumentError("time step must be finite"))
 end
 
-"""Translate `fn` in `(x,y)` for time `dt`, with physical velocities fixed."""
-function spatial_advection!(s::Vlasov, dt::Real)
+"""Translate `fn` in `(x,y)`; choose `method=:spectral` or `:semi_lagrangian`."""
+function check_advection_method(method)
+    method in (:spectral, :semi_lagrangian) ||
+        throw(ArgumentError("method must be :spectral or :semi_lagrangian"))
+end
+
+function periodic_queries!(queries, coordinates, displacement, lower, period)
+    for i in eachindex(coordinates)
+        queries[i] = lower + mod(coordinates[i] - displacement - lower, period)
+    end
+    queries
+end
+
+function cubic_translate_line!(output, cache, input, queries)
+    input[end] = input[1]
+    FastInterpolations.cubic_interp!(output, cache, input, queries)
+end
+
+function spatial_semi_lagrangian!(s, dt)
+    f = global_view(s.fn)
+    m = s.mesh
+    nx, ny = m.nx1, m.nx2
+    cx, cy = s.interpolation_caches[1:2]
+    (cx === nothing || cy === nothing) &&
+        throw(ArgumentError(
+            "semi-Lagrangian transport requires at least 3 points per advected axis"))
+    xinput, xoutput, xqueries = Vector{Float64}(undef, nx + 1),
+                                Vector{Float64}(undef, nx), Vector{Float64}(undef, nx)
+    yinput, youtput, yqueries = Vector{Float64}(undef, ny + 1),
+                                Vector{Float64}(undef, ny), Vector{Float64}(undef, ny)
+
+    for l in axes(f, 4), k in axes(f, 3), j in axes(f, 2)
+        velocity = m.x3[k]
+        for i in 1:nx
+            xinput[i] = real(f[i, j, k, l])
+        end
+        periodic_queries!(xqueries, m.x1, dt * velocity, m.x1min, m.x1max - m.x1min)
+        cubic_translate_line!(xoutput, cx, xinput, xqueries)
+        for i in 1:nx
+            f[i, j, k, l] = xoutput[i]
+        end
+    end
+
+    for l in axes(f, 4), k in axes(f, 3), i in axes(f, 1)
+        velocity = m.x4[l]
+        for j in 1:ny
+            yinput[j] = real(f[i, j, k, l])
+        end
+        periodic_queries!(yqueries, m.x2, dt * velocity, m.x2min, m.x2max - m.x2min)
+        cubic_translate_line!(youtput, cy, yinput, yqueries)
+        for j in 1:ny
+            f[i, j, k, l] = youtput[j]
+        end
+    end
+    s
+end
+
+function spatial_advection!(s::Vlasov, dt::Real; method=:spectral)
     check_dt(dt)
+    check_advection_method(method)
+    method === :semi_lagrangian && return spatial_semi_lagrangian!(s, dt)
     a = parent(s.fn)
     mul!(a, s.spatial_fft, a)
     f = global_view(s.fn)
@@ -127,14 +193,63 @@ function spatial_advection!(s::Vlasov, dt::Real)
 end
 
 """
-    velocity_advection!(s, dt; ex=s.poisson.ex, ey=s.poisson.ey)
+    velocity_advection!(s, dt; ex=s.poisson.ex, ey=s.poisson.ey, method=:spectral)
 
 Translate `ft` in `(vx,vy)` with acceleration `-E`, holding positions fixed.
 `ft` must first be populated by `transposexv!`. Fields are local `(x,y)`
 slabs with exactly the density layout. This operation does not update `fn`.
+`method` may be `:spectral` or `:semi_lagrangian`.
 """
-function velocity_advection!(s::Vlasov, dt::Real; ex=s.poisson.ex, ey=s.poisson.ey)
+function velocity_semi_lagrangian!(s, dt, ex, ey)
+    f = global_view(s.ft)
+    m = s.mesh
+    nvx, nvy = m.nx3, m.nx4
+    cvx, cvy = s.interpolation_caches[3:4]
+    (cvx === nothing || cvy === nothing) &&
+        throw(ArgumentError(
+            "semi-Lagrangian transport requires at least 3 points per advected axis"))
+    vxinput, vxoutput, vxqueries = Vector{Float64}(undef, nvx + 1),
+                                  Vector{Float64}(undef, nvx), Vector{Float64}(undef, nvx)
+    vyinput, vyoutput, vyqueries = Vector{Float64}(undef, nvy + 1),
+                                  Vector{Float64}(undef, nvy), Vector{Float64}(undef, nvy)
+    rx, ry = range_local(s.ft)[1:2]
+
+    for j in axes(f, 2), i in axes(f, 1)
+        ii, jj = i - first(rx) + 1, j - first(ry) + 1
+        acceleration = dt * real(ex[ii, jj])
+        for l in 1:nvy
+            for k in 1:nvx
+                vxinput[k] = real(f[i, j, k, l])
+            end
+            periodic_queries!(vxqueries, m.x3, -acceleration, m.x3min, m.x3max - m.x3min)
+            cubic_translate_line!(vxoutput, cvx, vxinput, vxqueries)
+            for k in 1:nvx
+                f[i, j, k, l] = vxoutput[k]
+            end
+        end
+    end
+
+    for j in axes(f, 2), i in axes(f, 1)
+        ii, jj = i - first(rx) + 1, j - first(ry) + 1
+        acceleration = dt * real(ey[ii, jj])
+        for k in 1:nvx
+            for l in 1:nvy
+                vyinput[l] = real(f[i, j, k, l])
+            end
+            periodic_queries!(vyqueries, m.x4, -acceleration, m.x4min, m.x4max - m.x4min)
+            cubic_translate_line!(vyoutput, cvy, vyinput, vyqueries)
+            for l in 1:nvy
+                f[i, j, k, l] = vyoutput[l]
+            end
+        end
+    end
+    s
+end
+
+function velocity_advection!(s::Vlasov, dt::Real; ex=s.poisson.ex, ey=s.poisson.ey,
+                             method=:spectral)
     check_dt(dt)
+    check_advection_method(method)
     layout_matches = size(ex) == size(ey) == size(s.poisson.density)
     for field in (ex, ey)
         if field isa PencilArray
@@ -149,6 +264,7 @@ function velocity_advection!(s::Vlasov, dt::Real; ex=s.poisson.ex, ey=s.poisson.
             all(z -> isfinite(z) && iszero(imag(z)), ey_local)
     MPI.Allreduce(valid, MPI.LAND, s.comm) ||
         throw(ArgumentError("fields must contain finite real values"))
+    method === :semi_lagrangian && return velocity_semi_lagrangian!(s, dt, ex_local, ey_local)
     a = parent(s.ft)
     mul!(a, s.velocity_fft, a)
     f = global_view(s.ft)

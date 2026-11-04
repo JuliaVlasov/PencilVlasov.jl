@@ -1,9 +1,24 @@
 # PencilVlasov.jl
 
-A Fourier-spectral, MPI-parallel Vlasov-Poisson **2D2V** solver using
+MPI-parallel electrostatic **2D2V Vlasov-Poisson** and electromagnetic
+**2D3V Vlasov-Maxwell** solvers using
 [PencilArrays.jl](https://github.com/jipolanco/PencilArrays.jl) for phase-space
 redistribution and [PencilFFTs.jl](https://github.com/jipolanco/PencilFFTs.jl)
 for the distributed 2D field solve.
+
+PencilVlasov.jl is a Julia version of the original Fortran
+[bsl_vm_2d2v_cart_spectral](https://github.com/selalib/bsl_vm_2d2v_cart_spectral)
+repository, which uses the [Selalib library](https://github.com/selalib/selalib).
+That Fortran code was used for the paper:
+
+> N. Crouseilles, P. Navaro, E. Sonnendrücker, “Charge conserving grid based
+> methods for the Vlasov-Maxwell equations,” *Comptes Rendus de Mécanique*
+> (Theoretical and Numerical Approaches for Vlasov-Maxwell Equations), **342**,
+> 636–646 (2014).
+
+The full-field 2D3V solver in this package is an extension, not a reproduction
+of the paper's charge-conserving scheme; its discrete Gauss law is not
+guaranteed to remain exact.
 
 The electron sign convention is
 
@@ -13,11 +28,18 @@ df/dt + vx df/dx + vy df/dy - Ex df/dvx - Ey df/dvy = 0
 E = -gradient(phi),    n = integral f dvx dvy
 ```
 
-The distribution always lives on a **4D `(x,y,vx,vy)` grid**. There is no full
-4D Fourier transform: each transport step transforms just its two advected
-axes, holding the other two in physical space. Spatial shifts multiply by
+The electrostatic distribution lives on a **4D `(x,y,vx,vy)` grid**. There is
+no full 4D Fourier transform: the spectral method transforms only its two
+advected axes, holding the other two in physical space. By default, spatial shifts multiply by
 `exp(-im*dt*(kx*vx + ky*vy))`; velocity shifts multiply by
 `exp(+im*dt*(eta_x*Ex + eta_y*Ey))`.
+
+The separate `VlasovMaxwell` solver uses a **5D `(x,y,vx,vy,vz)` grid** and
+evolves all six components of `E` and `B`. Its PSTD field solver is documented
+below; the supplied Fortran reference (`vm4d_spectral_charge.F90` and
+`sll_vlasov4d_spectral.F90`) instead couples 2D2V kinematics to TE-polarized
+`(Ex,Ey,Bz)` fields. The new solver is a genuine 2D3V extension, not a direct
+translation of that reduced field model.
 
 ## Run
 
@@ -49,11 +71,9 @@ roundoff-sized mean charge is removed by setting the Fourier zero mode to zero.
 
 Restore dependencies and run the small Landau-damping example:
 
-The checked-in lockfile targets Julia **1.8.2**; the serial and MPI tests were
-validated with that runtime and its pinned PencilArrays 0.17.9 / PencilFFTs
-0.14.2 APIs. On substantially newer Julia runtimes, the old transitive
-dependencies may require `Pkg.update()` within the existing compatibility
-bounds before they can load.
+The package now requires Julia **1.10 or newer** because the selectable
+FastInterpolations-based transport method depends on that runtime. PencilArrays
+and PencilFFTs remain within their existing compatibility bounds.
 
 ```sh
 julia --startup-file=no --project -e 'using Pkg; Pkg.instantiate()'
@@ -120,9 +140,9 @@ coordinates. Both phase-space pencils retain `(x,y,vx,vy)` logical order:
 `compute_charge!` retains its historical name but computes particle **density**,
 not the Poisson right-hand side `background_density - n`.
 
-## Resolution and conventions
+## 2D2V resolution and conventions
 
-All four uniform grids are periodic and exclude the upper endpoint.
+All four 2D2V uniform grids are periodic and exclude the upper endpoint.
 Truncated velocity grids therefore require negligible boundary tails; periodic
 velocity transport is not an absorbing or outflow boundary condition.
 `diagnostics` reports mass, kinetic/electric/total energy, momentum, minimum
@@ -145,6 +165,78 @@ not conserved exactly. Mass is conserved to floating-point accuracy.
 Spatial/velocity resolution, velocity truncation, and time-step convergence
 must all be checked.
 
+## 2D3V Vlasov-Maxwell
+
+`Mesh3V` and `VlasovMaxwell` provide a separate electromagnetic model, leaving
+the 2D2V Poisson solver and its API intact. It uses spectral spatial
+translation, cubic semi-Lagrangian translation along velocity axes, and a
+symmetric composition of the three velocity kicks for the electron Lorentz
+force. A two-dimensional PSTD discretization advances the complete field
+triples:
+
+```julia
+mesh = Mesh3V(12, 10, 16, 16, 16; vx=(-6, 6), vy=(-6, 6), vz=(-6, 6))
+vm = VlasovMaxwell(mesh; c=1)
+f0(x, y, vx, vy, vz) =
+    (1 + 0.01cos(x / 2) * cos(y / 2)) *
+    exp(-(vx^2 + vy^2 + vz^2) / 2) / (2π)^(3 / 2)
+initialize!(vm, f0; normalize=true)
+advance!(vm, 0.002, 10)
+d = diagnostics(vm)  # collective; includes the Gauss-law residual
+```
+
+The standalone sample is `julia --startup-file=no --project examples/maxwell.jl`.
+
+The 5D distribution is never transformed as a whole. Its canonical pencil is
+distributed in `vz` and keeps complete `(x,y)` planes for spatial advection;
+the staging pencil is distributed in `y` and keeps complete `(vx,vy,vz)`
+velocity volumes for moments and velocity transport. The six fields and
+moments use the same spatial slabs, and PencilFFTs handles the distributed
+2D transforms. This slab topology supports at most `min(nx, ny, nvz)` ranks.
+
+In normalized units, `q/m=-1`, permittivity is one, `mu=1/c^2`, and a uniform
+immobile positive background supplies the neutralizing charge. The stored
+`J` components are the particle momentum moments `integral(v*f) dv`; Ampere's
+equation uses their positive sign because the electron charge current is `-J`.
+The Vlasov acceleration is `-(E + v cross B)`. Maxwell's equations are
+advanced by classical RK4 in Fourier space, with the current frozen at the
+midpoint of the symmetric Vlasov split. The explicit field update requires a
+wave-CFL-sized timestep (for vacuum modes, `c*|k|*dt <= 2sqrt(2)` is the RK4
+stability bound on the imaginary axis).
+
+In this convention, `div(E) = background_density - n`,
+`dE/dt = c^2 curl(B) + integral(v*f) dv`, and `dB/dt = -curl(E)`.
+
+The mesh is periodic in space and all three velocity coordinates. Velocity
+domains must contain negligible boundary tails. This initial coupled solver
+does **not** use the charge-conserving flux-current scheme from the Fortran
+reference: semi-Lagrangian velocity interpolation and midpoint moment coupling
+do not exactly preserve the discrete continuity equation. Gauss's law is
+projected at initialization, then its residual is reported by diagnostics but
+is not guaranteed to remain zero. `B` is initialized to zero unless a uniform
+triple is supplied with `magnetic=(Bx,By,Bz)`. All ranks must call initialization,
+stepping, and diagnostics collectively in matching order.
+
+## Transport methods
+
+Both `spatial_advection!` and `velocity_advection!` accept
+`method=:spectral` (the default) or `method=:semi_lagrangian`. The latter
+performs dimension-by-dimension periodic cubic-spline interpolation through
+FastInterpolations.jl, using the same backward characteristics and endpoint-
+excluding uniform grids as the spectral method:
+
+```julia
+spatial_advection!(s, 0.05; method=:semi_lagrangian)
+transposexv!(s)
+velocity_advection!(s, 0.05; method=:semi_lagrangian)
+transposevx!(s)
+```
+
+The semi-Lagrangian interpolator requires at least three points on each
+advected axis. It is periodic in all four dimensions, including truncated
+velocity dimensions; it is not positivity-preserving and may have small
+interpolation errors. `step!` continues to use the spectral default.
+
 ## Tests
 
 The same suite runs on one, two, or four ranks:
@@ -157,6 +249,10 @@ julia --startup-file=no --project -e \
 
 It checks analytic Poisson modes (including coordinate-axis modes),
 neutrality/zero-mode handling, analytic spatial and velocity translations,
+semi-Lagrangian cubic translations and default method selection,
 real-preserving Nyquist behavior, uneven redistribution and FFT round trips,
 homogeneous equilibrium, mass/energy diagnostics, one-rank versus distributed
 nonlinear evolution, and fixed-final-time second-order refinement.
+The Maxwell tests additionally cover the PSTD vacuum-wave signs, initial
+Gauss projection, constant-electric-field Lorentz transport, and MPI
+rank-independent evolution.

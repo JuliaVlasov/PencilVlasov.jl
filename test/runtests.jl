@@ -36,4 +36,5 @@ global_sum(x) = MPI.Allreduce(x, +, COMM)
     include("test_poisson.jl")
     include("test_transport.jl")
     include("test_integration.jl")
+    include("test_maxwell.jl")
 end

@@ -1,6 +1,8 @@
 # PencilVlasov.jl
 
-A distributed Fourier-spectral 2D2V electron Vlasov-Poisson solver. See the
+A distributed 2D2V Vlasov-Poisson and full-field 2D3V Vlasov-Maxwell package.
+The Maxwell solver uses PSTD fields and cubic-spline semi-Lagrangian velocity
+transport. See the
 [README](https://github.com/JuliaVlasov/PencilVlasov.jl#readme) for the numerical
 method, MPI launch commands, slab decomposition limits, and resolution guidance.
 
