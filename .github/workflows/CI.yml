@@ -57,3 +57,21 @@ jobs:
             using PencilVlasov
             DocMeta.setdocmeta!(PencilVlasov, :DocTestSetup, :(using PencilVlasov); recursive=true)
             doctest(PencilVlasov)'
+  mpi:
+    name: MPI (${{ matrix.ranks }} ranks)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ranks: [2, 4]
+    steps:
+      - uses: actions/checkout@v2
+      - uses: julia-actions/setup-julia@v1
+        with:
+          version: '1.8'
+      - uses: julia-actions/cache@v1
+      - run: julia --startup-file=no --project -e 'using Pkg; Pkg.instantiate()'
+      - run: |
+          julia --startup-file=no --project -e '
+            using MPI
+            run(`$(mpiexec()) -n ${{ matrix.ranks }} $(Base.julia_cmd()) --threads=1 --startup-file=no --project test/runtests.jl`)'

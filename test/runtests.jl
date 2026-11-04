@@ -1,81 +1,39 @@
 using PencilVlasov
+using PencilArrays
 using FFTW
+using MPI
+using LinearAlgebra: mul!, ldiv!
 using Test
 
-@testset "Poisson 2D on rectangular grid" begin
+MPI.Initialized() || MPI.Init()
+const COMM = MPI.COMM_WORLD
+const NRANKS = MPI.Comm_size(COMM)
+global_max(x) = MPI.Allreduce(x, max, COMM)
+global_sum(x) = MPI.Allreduce(x, +, COMM)
 
-    mesh = Mesh( 64, 128, 128, 128)
-    x = mesh.x1
-    y = mesh.x2
-    
-    ex   = zeros(ComplexF64, (mesh.nx1, mesh.nx2))
-    ey   = zeros(ComplexF64, (mesh.nx1, mesh.nx2))
-    ρ    = zeros(ComplexF64, (mesh.nx1, mesh.nx2))
-    
-    ρ   .= - 2 * sin.(x) .* cos.(y')
-
-    poisson!( ex, ey, mesh, ρ)
-
-    @test maximum(abs.( ex .- (cos.(x) .* cos.(y')))) < 1e-14
-    @test maximum(abs.( ey .+ (sin.(x) .* sin.(y')))) < 1e-14
-
-end
-
-@testset "Vlasov-Maxwell 2d2v" begin
-
-     ϵ = 0.01
-     kx = 0.5
-     ky = 0.5
-     nx, ny = 32, 32
-     nvx, nvy = 64, 64
-     mesh = Mesh( nx, ny, nvx, nvy)
-
-     vlasov = Vlasov(mesh)
-
-     for l=1:mesh.nx4, k=1:mesh.nx3, j=1:mesh.nx2, i=1:mesh.nx1
-         x  = mesh.x1min+(i-1)*mesh.dx1
-         y  = mesh.x2min+(j-1)*mesh.dx2
-         vx = mesh.x3min+(k-1)*mesh.dx3
-         vy = mesh.x4min+(l-1)*mesh.dx4
-         v2 = vx*vx+vy*vy
-         vlasov.fn[i,j,k,l] = ( 1 + ϵ * cos(kx * x) * cos( ky * y )) * exp(-v2)
-     end
-
-
-     p = (3, 4, 1, 2)
-     @test vlasov.ft != permutedims(vlasov.fn, p)
-
-     transposexv!(vlasov)
-
-     @test vlasov.ft == permutedims(vlasov.fn, p)
-     @test vlasov.fn == permutedims(vlasov.ft, p)
-
-
-     ρ = complex.(compute_charge(vlasov))
-     ex = zeros(ComplexF64, (mesh.nx1, mesh.nx2))
-     ey = zeros(ComplexF64, (mesh.nx1, mesh.nx2))
-
-     poisson!(ex, ey, mesh, ρ)
-#    
-#    transposevx!(vlasov4d)
-#    advection_x1!(vlasov4d,0.5dt)
-#    advection_x2!(vlasov4d,0.5dt)
-#    
-#    for istep = 1:nstep
-#    
-#         transposexv!(vlasov4d)
-#    
-#         compute_current(vlasov4d)
-#    
-#         solve_ampere!(maxwell, dt)
-#    
-#         advection_x3x4(vlasov4d, dt)
-#    
-#         transposevx!(vlasov4d)
-#    
-#         advection_x1(vlasov4d,dt)
-#         advection_x2(vlasov4d,dt)
-#    
-#    end
-#
+@testset "PencilVlasov ($NRANKS ranks)" begin
+    @testset "Mesh and validation" begin
+        m = Mesh(7, 9, 10, 11; x=(-1, 5), y=(2, 10), vx=(-3, 5), vy=(-4, 6))
+        @test size(m) == (7, 9, 10, 11)
+        @test m.x1[1] == -1
+        @test m.x1[end] ≈ 5 - m.dx1
+        @test_throws ArgumentError Mesh(1, 9, 10, 11)
+        @test_throws ArgumentError Mesh(7, 9, 10, 11; vx=(1, -1))
+        @test_throws ArgumentError Mesh(7, 9, 10, 11; y=(0, Inf))
+        @test_throws ArgumentError Vlasov(m; background_density=0)
+        @test_throws ArgumentError Vlasov(m; neutrality_tol=-1)
+        s = Vlasov(m)
+        @test_throws ArgumentError initialize!(s, (x, y, v, w) -> NaN)
+        @test_throws ArgumentError initialize!(s, (x, y, v, w) ->
+            w == m.x4[end] ? NaN : 1)
+        @test_throws ArgumentError initialize!(s, (x, y, v, w) -> 1im)
+        @test_throws ArgumentError initialize!(s, (x, y, v, w) -> -1; normalize=true)
+        @test_throws ArgumentError spatial_advection!(s, Inf)
+        @test_throws ArgumentError advance!(s, 0.1, -1)
+        @test_throws DimensionMismatch velocity_advection!(s, 0.1; ex=zeros(1, 1))
+    end
+    include("test_pencil_arrays.jl")
+    include("test_poisson.jl")
+    include("test_transport.jl")
+    include("test_integration.jl")
 end
