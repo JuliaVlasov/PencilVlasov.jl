@@ -1,6 +1,5 @@
 using PencilVlasov
 using MPI
-include("energy_plot.jl")
 
 MPI.Init()
 comm = MPI.COMM_WORLD
@@ -38,16 +37,13 @@ final = diagnostics(solver)
 if rank == 0
     prefix = joinpath(@__DIR__, "landau_damping")
     csv_path = prefix * "_electric_energy.csv"
-    svg_path = prefix * "_electric_energy.svg"
     open(csv_path, "w") do io
         println(io, "time,electric_energy")
         for (t, energy) in zip(times, electric_energies)
             println(io, "$t,$energy")
         end
     end
-    write_electric_energy_plot(svg_path, times, electric_energies)
     println("Electric-energy history: $csv_path")
-    println("Electric-energy plot: $svg_path")
     println("Relative mass drift: ", (final.mass - initial.mass) / initial.mass)
     println("Relative energy drift: ",
             (final.total_energy - initial.total_energy) / initial.total_energy)

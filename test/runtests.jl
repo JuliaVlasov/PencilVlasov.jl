@@ -10,23 +10,6 @@ const COMM = MPI.COMM_WORLD
 const NRANKS = MPI.Comm_size(COMM)
 global_max(x) = MPI.Allreduce(x, max, COMM)
 global_sum(x) = MPI.Allreduce(x, +, COMM)
-include("../examples/energy_plot.jl")
-
-@testset "Electric energy SVG" begin
-    mktempdir() do dir
-        path = joinpath(dir, "electric-energy.svg")
-        write_electric_energy_plot(path, [0.0, 0.5, 1.0], [1e-2, 1e-3, 2e-4])
-        svg = read(path, String)
-        @test occursin("Landau damping: electric field energy", svg)
-        @test occursin("Time (simulation units)", svg)
-        @test occursin("Electric field energy", svg)
-        @test occursin("logarithmic energy axis", svg)
-        @test length(collect(eachmatch(r"<polyline\b", svg))) == 1
-        @test_throws ArgumentError write_electric_energy_plot(path, [0.0], [1.0])
-        @test_throws ArgumentError write_electric_energy_plot(path, [0.0, 0.0], [1.0, 2.0])
-        @test_throws ArgumentError write_electric_energy_plot(path, [0.0, 1.0], [1.0, 0.0])
-    end
-end
 
 @testset "PencilVlasov ($NRANKS ranks)" begin
     @testset "Mesh and validation" begin
