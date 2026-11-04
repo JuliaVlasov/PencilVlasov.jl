@@ -60,6 +60,15 @@ julia --startup-file=no --project -e 'using Pkg; Pkg.instantiate()'
 julia --startup-file=no --project examples/example.jl
 ```
 
+The example samples electric energy after every `dt=0.05` step through `t=5`.
+It prints each sample as CSV and, on rank 0 only, writes
+`examples/landau_damping_electric_energy.csv` and the dependency-free SVG plot
+`examples/landau_damping_electric_energy.svg`. The SVG uses a logarithmic
+vertical axis and plots the domain-integrated electrostatic energy
+`1/2 integral (Ex^2 + Ey^2) dx dy`. Open the SVG in a browser or image viewer;
+the CSV can also be plotted with any preferred tool. Only rank 0 writes these
+files; every MPI rank still participates in each collective diagnostic.
+
 For MPI, use the launcher belonging to MPI.jl's configured MPI library:
 
 ```sh
