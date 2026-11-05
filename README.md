@@ -235,6 +235,7 @@ reproduce relativistic momenta/velocities or conservative PPM transport.
 Periodic velocity tails and interpolation errors must still be monitored.
 `Bz` is stored at a half-time: the standard energy diagnostic combines this
 staggered B with integer-time E and f, not a time-centered conserved energy.
+All ranks participate in stepping and diagnostics; only rank 0 prints results.
 For two ranks:
 
 ```sh
