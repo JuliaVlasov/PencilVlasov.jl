@@ -1,5 +1,12 @@
 # PencilVlasov.jl
 
+**Disclaimer:** This work was developed with AI assistance as an experiment to
+assess the feasibility of translating an existing Fortran code into Julia and
+implementing previously published numerical methods. It does not claim new
+numerical methods. The code has been checked and reviewed, but issues may remain.
+Please report any bugs or unexpected results through
+[GitHub issues](https://github.com/JuliaVlasov/PencilVlasov.jl/issues).
+
 MPI-parallel electrostatic **2D2V Vlasov-Poisson** and electromagnetic
 **2D3V Vlasov-Maxwell** solvers using
 [PencilArrays.jl](https://github.com/jipolanco/PencilArrays.jl) for phase-space
