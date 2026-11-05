@@ -207,14 +207,14 @@ function spatial_advection!(s::VlasovMaxwell, dt::Real; method=:spectral)
     s
 end
 
-function velocity_kick_x!(s, dt)
+function velocity_kick_x!(s, dt; planar=true)
     f, m = parent(s.ft), s.mesh
     ex, by, bz = parent(s.E[1]), parent(s.B[2]), parent(s.B[3])
     n = m.nvx
     input, output, queries = Vector{Float64}(undef, n + 1),
                              Vector{Float64}(undef, n), Vector{Float64}(undef, n)
     for j in axes(f, 2), i in axes(f, 1), q in axes(f, 5), l in axes(f, 4)
-        acceleration = -real(ex[i, j]) - m.vy[l] * real(bz[i, j]) +
+        acceleration = (planar ? -real(ex[i, j]) - m.vy[l] * real(bz[i, j]) : 0.0) +
                        m.vz[q] * real(by[i, j])
         for k in 1:n
             input[k] = real(f[i, j, k, l, q])
@@ -227,15 +227,15 @@ function velocity_kick_x!(s, dt)
     end
 end
 
-function velocity_kick_y!(s, dt)
+function velocity_kick_y!(s, dt; planar=true)
     f, m = parent(s.ft), s.mesh
     ey, bx, bz = parent(s.E[2]), parent(s.B[1]), parent(s.B[3])
     n = m.nvy
     input, output, queries = Vector{Float64}(undef, n + 1),
                              Vector{Float64}(undef, n), Vector{Float64}(undef, n)
     for j in axes(f, 2), i in axes(f, 1), q in axes(f, 5), k in axes(f, 3)
-        acceleration = -real(ey[i, j]) - m.vz[q] * real(bx[i, j]) +
-                       m.vx[k] * real(bz[i, j])
+        acceleration = (planar ? -real(ey[i, j]) + m.vx[k] * real(bz[i, j]) : 0.0) -
+                       m.vz[q] * real(bx[i, j])
         for l in 1:n
             input[l] = real(f[i, j, k, l, q])
         end
@@ -267,11 +267,128 @@ function velocity_kick_z!(s, dt)
     end
 end
 
+@inline function velocity_departure_xy(vx, vy, ex, ey, bz, dt)
+    theta = bz * dt
+    c, s = cos(theta), sin(theta)
+    half_ex, half_ey = (dt / 2) * ex, (dt / 2) * ey
+    half_ex + c * (vx + half_ex) + s * (vy + half_ey),
+    half_ey - s * (vx + half_ex) + c * (vy + half_ey)
+end
+
+function velocity_rotation_xy_2d!(s::VlasovMaxwell, dt)
+    f, m = parent(s.ft), s.mesh
+    ex, ey, bz = map(parent, (s.E[1], s.E[2], s.B[3]))
+    nvx, nvy = m.nvx, m.nvy
+    input, output = Matrix{Float64}(undef, nvx, nvy),
+                    Matrix{Float64}(undef, nvx, nvy)
+    bc = (FastInterpolations.PeriodicBC(endpoint=:exclusive,
+                                        period=m.vxmax - m.vxmin),
+          FastInterpolations.PeriodicBC(endpoint=:exclusive,
+                                        period=m.vymax - m.vymin))
+    for j in axes(f, 2), i in axes(f, 1), q in axes(f, 5)
+        for l in 1:nvy, k in 1:nvx
+            input[k, l] = real(f[i, j, k, l, q])
+        end
+        interpolant = FastInterpolations.cubic_interp((m.vx, m.vy), input; bc)
+        ex_local, ey_local, bz_local = real(ex[i, j]), real(ey[i, j]), real(bz[i, j])
+        for l in 1:nvy, k in 1:nvx
+            vx_depart, vy_depart = velocity_departure_xy(
+                m.vx[k], m.vy[l], ex_local, ey_local, bz_local, dt)
+            vx_query = m.vxmin + mod(vx_depart - m.vxmin, m.vxmax - m.vxmin)
+            vy_query = m.vymin + mod(vy_depart - m.vymin, m.vymax - m.vymin)
+            output[k, l] = interpolant((vx_query, vy_query))
+        end
+        for l in 1:nvy, k in 1:nvx
+            f[i, j, k, l, q] = output[k, l]
+        end
+    end
+    s
+end
+
+function velocity_plane_translate!(plane, axis, grid, transverse, cache,
+                                   lower, period, slope, shift)
+    iszero(slope) && iszero(shift) && return plane
+    n = length(grid)
+    input, output, queries = zeros(n + 1), zeros(n), zeros(n)
+    for j in eachindex(transverse)
+        line = axis == 1 ? view(plane, :, j) : view(plane, j, :)
+        input[1:n] .= line
+        periodic_queries!(queries, grid, -(slope * transverse[j] + shift), lower, period)
+        cubic_translate_line!(output, cache, input, queries)
+        line .= output
+    end
+    plane
+end
+
+function velocity_rotation_xy_shear!(s::VlasovMaxwell, dt)
+    f, m = parent(s.ft), s.mesh
+    ex, ey, bz = map(parent, (s.E[1], s.E[2], s.B[3]))
+    plane = zeros(m.nvx, m.nvy)
+    translate_x!(slope, shift) = velocity_plane_translate!(
+        plane, 1, m.vx, m.vy, s.interpolation_caches[1],
+        m.vxmin, m.vxmax - m.vxmin, slope, shift)
+    translate_y!(slope, shift) = velocity_plane_translate!(
+        plane, 2, m.vy, m.vx, s.interpolation_caches[2],
+        m.vymin, m.vymax - m.vymin, slope, shift)
+    for j in axes(f, 2), i in axes(f, 1)
+        theta = real(bz[i, j]) * dt
+        isfinite(theta) || throw(ArgumentError("magnetic rotation angle must be finite"))
+        # Reduce full turns, then bound subrotation angles away from odd pi.
+        angle = rem2pi(theta, RoundNearest)
+        nrot = max(1, ceil(Int, abs(angle) / (π / 2)))
+        a, b = -tan(angle / (2nrot)), sin(angle / nrot)
+        dx, dy = dt / 2 * real(ex[i, j]), dt / 2 * real(ey[i, j])
+        for q in axes(f, 5)
+            plane .= real.(view(f, i, j, :, :, q))
+            translate_x!(0.0, dx)
+            translate_y!(0.0, dy)
+            # Pullbacks compose in reverse map order; this palindrome is Sy*Sx*Sy.
+            for _ in 1:nrot
+                translate_y!(a, 0.0)
+                translate_x!(b, 0.0)
+                translate_y!(a, 0.0)
+            end
+            translate_y!(0.0, dy)
+            translate_x!(0.0, dx)
+            view(f, i, j, :, :, q) .= plane
+        end
+    end
+    s
+end
+
+"""
+    velocity_advection!(s::VlasovMaxwell, dt; method=:semi_lagrangian)
+
+Use the dimension-by-dimension cubic semi-Lagrangian method, or select
+`:semi_lagrangian_2d` to interpolate jointly in `(vx,vy)` after a symmetric
+half-electric-kick / exact-rotation / half-electric-kick trace for frozen
+`(Ex,Ey,Bz)`. This is second-order in time for the combined frozen-field
+characteristic. The remaining `Bx`, `By`, and `Ez` Lorentz terms are
+symmetrically split into 1D velocity kicks.
+`:semi_lagrangian_shear` uses the same electric half kicks but factors rotation
+into three periodic 1D cubic translations (vy, vx, vy). It preserves discrete
+velocity sums without rescaling. Large angles are subdivided to avoid tangent
+singularities. Wrapped shears approximate rotation on R^2 only for small tails.
+"""
 function velocity_advection!(s::VlasovMaxwell, dt::Real; method=:semi_lagrangian)
     check_dt(dt)
-    check_advection_method(method)
-    method === :semi_lagrangian ||
-        throw(ArgumentError("VlasovMaxwell velocity transport requires method=:semi_lagrangian"))
+    method in (:semi_lagrangian, :semi_lagrangian_2d, :semi_lagrangian_shear) ||
+        throw(ArgumentError(
+            "VlasovMaxwell velocity transport requires :semi_lagrangian, :semi_lagrangian_2d, or :semi_lagrangian_shear"))
+    if method !== :semi_lagrangian
+        velocity_kick_z!(s, dt / 2)
+        velocity_kick_x!(s, dt / 2; planar=false)
+        velocity_kick_y!(s, dt / 2; planar=false)
+        if method === :semi_lagrangian_shear
+            velocity_rotation_xy_shear!(s, dt)
+        else
+            velocity_rotation_xy_2d!(s, dt)
+        end
+        velocity_kick_y!(s, dt / 2; planar=false)
+        velocity_kick_x!(s, dt / 2; planar=false)
+        velocity_kick_z!(s, dt / 2)
+        return s
+    end
     velocity_kick_x!(s, dt / 2)
     velocity_kick_y!(s, dt / 2)
     velocity_kick_z!(s, dt)
@@ -327,7 +444,7 @@ function maxwell_fields_step!(s::VlasovMaxwell, dt)
 end
 
 """
-    step!(s::VlasovMaxwell, dt)
+    step!(s::VlasovMaxwell, dt; velocity_method=:semi_lagrangian)
 
 Second-order symmetric Vlasov-Maxwell split: a Vlasov half-step, Maxwell PSTD
 RK4 update with the midpoint particle current, then a Vlasov half-step. Each
@@ -337,11 +454,11 @@ permittivity and electron current `-integral(v*f)`. This is not a
 charge-conserving discrete current scheme: monitor Gauss residuals in
 `diagnostics(s)`; exact Gauss-law preservation is not claimed.
 """
-function step!(s::VlasovMaxwell, dt::Real)
+function step!(s::VlasovMaxwell, dt::Real; velocity_method=:semi_lagrangian)
     check_dt(dt)
     spatial_advection!(s, dt / 4)
     transposexv!(s)
-    velocity_advection!(s, dt / 2)
+    velocity_advection!(s, dt / 2; method=velocity_method)
     transposevx!(s)
     spatial_advection!(s, dt / 4)
     transposexv!(s)
@@ -350,18 +467,19 @@ function step!(s::VlasovMaxwell, dt::Real)
     transposevx!(s)
     spatial_advection!(s, dt / 4)
     transposexv!(s)
-    velocity_advection!(s, dt / 2)
+    velocity_advection!(s, dt / 2; method=velocity_method)
     transposevx!(s)
     spatial_advection!(s, dt / 4)
     s.time += dt
     s
 end
 
-function advance!(s::VlasovMaxwell, dt::Real, nsteps::Integer)
+function advance!(s::VlasovMaxwell, dt::Real, nsteps::Integer;
+                  velocity_method=:semi_lagrangian)
     check_dt(dt)
     nsteps >= 0 || throw(ArgumentError("nsteps must be nonnegative"))
     for _ in 1:nsteps
-        step!(s, dt)
+        step!(s, dt; velocity_method)
     end
     s
 end

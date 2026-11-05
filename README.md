@@ -181,11 +181,135 @@ f0(x, y, vx, vy, vz) =
     (1 + 0.01cos(x / 2) * cos(y / 2)) *
     exp(-(vx^2 + vy^2 + vz^2) / 2) / (2π)^(3 / 2)
 initialize!(vm, f0; normalize=true)
-advance!(vm, 0.002, 10)
+advance!(vm, 0.002, 10; velocity_method=:semi_lagrangian_2d)
 d = diagnostics(vm)  # collective; includes the Gauss-law residual
 ```
 
 The standalone sample is `julia --startup-file=no --project examples/maxwell.jl`.
+
+### VALIS-style spectral flux-current example
+
+Run `julia --startup-file=no --project examples/valis_style.jl` for a
+**non-relativistic TE analogue**, carrying a passive `vz` profile in the existing
+5D solver with only `Ex`, `Ey`, and `Bz` active. It follows the user's corrected
+VALIS steps and the timing in the original Fortran
+`vm4d_spectral_charge.F90`: spectral `x/2, y/2`, coupled 2D cubic velocity
+transport for `dt`, then spectral `y/2, x/2`.
+The transport rates are `dx/dt=vx`, `dy/dt=vy`, `dvx/dt=-Ex-vy*Bz`,
+and `dvy/dt=-Ey+vx*Bz`; `vz` is unchanged. The existing kinetic-energy
+diagnostic includes the passive `vz` contribution.
+Initialization computes charge and solves Poisson for `E^0`, then initializes
+`B^(-1/2)` by a backward half-step of Faraday's law from `B^0`. Each step
+recomputes ordinary particle currents from `f^n`, advances Faraday from
+`B^(n-1/2)` to `B^(n+1/2)`, and uses their average `B^n` for a half-step
+Ampere predictor to `E^(n+1/2)`. Velocity transport uses that predicted E and
+the staggered `B^(n+1/2)`, as in the Fortran. The two flux currents along each
+spatial direction are averaged, E is restored to `E^n`, and a full-step
+Ampere corrector uses the averaged currents and `B^(n+1/2)`.
+These choices are explicit in `vm4d_spectral_charge.F90:67-87, 131-150`;
+`sll_vlasov4d_spectral_charge.F90:300-312` selects the fields for velocity
+transport. Field and rotation signs follow this package's documented electron
+convention, rather than copying the opposite Fortran rotation sign.
+Fields use staggered PSTD Faraday/Ampere updates, not the general solver's RK4
+composition; choose a wave-CFL-sized timestep (`c*max|k|*dt < 2` for vacuum).
+
+For each spectral spatial stage of duration `tau`, the particle flux multiplier
+is `(1-exp(-im*k*v*tau))/(im*k*tau)`, with analytic zero-mode limit `v`.
+It enforces spectral continuity without the extra `ik` in the original comment.
+The electron charge current is minus the stored particle flux. Spatial shifts
+and fields share the real-preserving, frozen even-grid Nyquist convention.
+After velocity transport, this example **adds local density rescaling**
+`f *= n_before/n_after` in each spatial cell. This correction is not in the
+Fortran: it removes interpolation-induced density changes so Gauss's law
+remains at roundoff, given initially compatible charge, without repeated
+Poisson projection. Vacuum cells are set
+to zero; nonvacuum cells with unresolved/nonpositive final density are rejected
+collectively rather than divided by a tiny number. It does not make cubic
+interpolation positivity- or energy-preserving.
+
+The inspiration is N. J. Sircombe and T. D. Arber,
+["VALIS: A split-conservative scheme for the relativistic 2D Vlasov-Maxwell
+system"](https://doi.org/10.1016/j.jcp.2009.03.029), *Journal of Computational
+Physics* **228**, 4773-4788 (2009). This example is **not VALIS**: it does not
+reproduce relativistic momenta/velocities or conservative PPM transport.
+Periodic velocity tails and interpolation errors must still be monitored.
+`Bz` is stored at a half-time: the standard energy diagnostic combines this
+staggered B with integer-time E and f, not a time-centered conserved energy.
+For two ranks:
+
+```sh
+julia --startup-file=no --project -e 'using MPI; run(`$(mpiexec()) -n 2 $(Base.julia_cmd()) --threads=1 --startup-file=no --project examples/valis_style.jl`)'
+```
+
+#### Three-shear rotation without density rescaling
+
+Select `velocity_advection!(vm, dt; method=:semi_lagrangian_shear)`, or pass
+`velocity_method=:semi_lagrangian_shear` to `step!`/`advance!`. Electric half
+kicks surround three periodic 1D cubic-spline pullbacks in `vy, vx, vy`.
+For `theta=Bz*dt`, their departure-point coefficients are
+`-tan(theta/2), sin(theta), -tan(theta/2)` respectively, giving the electron
+backward rotation `R(-theta)`. This is an exact rotation factorization before
+interpolation, not the small-angle directional Lorentz split.
+Full turns are reduced modulo `2pi`; remaining rotations are subdivided into
+angles no larger than `pi/2`, avoiding the tangent singularity at odd `pi`.
+Negative/zero fields and timesteps use the same formula.
+
+Each periodic uniform-grid cubic translation preserves its discrete line sum
+to roundoff, so this method preserves each spatial cell's velocity sum
+**without rescaling**. It still introduces interpolation error and is not
+positivity- or energy-preserving. Wrapping intermediate shears on a finite
+velocity torus is not globally identical to rotation on the plane: negligible
+tails throughout the intermediate shear stages are necessary. The `Bx`, `By`,
+and `Ez` residual terms retain the same symmetric 1D kick splitting used by
+the 2D interpolation method, with second-order splitting error for combined
+fields.
+
+The VALIS-style example keeps corrected 2D interpolation as its default.
+Run its uncorrected three-shear alternative with:
+
+```sh
+julia --startup-file=no --project examples/valis_style.jl semi_lagrangian_shear
+```
+
+In code, use
+`valis_style_step!(solver, dt, workspace; velocity_method=:semi_lagrangian_shear)`.
+That branch skips both density measurement for correction and the correction
+itself; no normalization or extra Poisson projection is performed.
+On one and two ranks, the 100-step magnetic test has a maximum Gauss residual
+of `2.01e-14` without correction; the standalone 100-step sample accumulates
+`1.08e-13`. Per-cell velocity sums in the rotation tests agree to approximately
+`1.01e-14` relative error. These are accumulated floating-point errors, not an
+exact-arithmetic or positivity guarantee.
+
+### Classic moment-current scheme example
+
+Run `julia --startup-file=no --project examples/classic_scheme.jl` for the
+non-relativistic TE **classic** scheme from the `VA_CLASSIC` branch of
+`vm4d_spectral_charge.F90:152-177`. It shares the VALIS-style example's
+Poisson initialization, backward half-step initialization of B, staggered
+Faraday update, and half-step Ampere predictor. It saves the ordinary moment
+current `J^n`, then applies spectral `x/2, y/2`, full-step 2D cubic velocity
+advection with `E^(n+1/2), B^(n+1/2)`, and spectral `y/2, x/2`.
+After transport, it recomputes the ordinary moment current `J^(n+1)`, restores
+`E^n`, and performs the full-step Ampere corrector with
+`0.5*(J^n + J^(n+1))` and `B^(n+1/2)`. The spatial flux-current calculations
+shown in the original loop are omitted here because the classic corrector
+does not use them. **No density rescaling or repeated Poisson projection is
+applied**: exact charge conservation is not expected.
+
+The script runs the classic and VALIS-style examples on the same initial
+distribution (`12x10x16x16x8`, `dt=0.002`, 100 steps), printing their Gauss
+residuals every ten steps on rank 0. On one and two MPI ranks the maximum
+residuals were **3.71e-11 for classic** versus **4.06e-15 for VALIS-style**.
+The comparison reflects both the different currents and the added velocity
+density correction in VALIS-style, not the current choice alone.
+Both examples use non-relativistic velocities with passive `vz`, not the
+paper's relativistic momenta or PPM transport; the same CFL, periodic-tail,
+and staggered-energy caveats apply. To run on two ranks:
+
+```sh
+julia --startup-file=no --project -e 'using MPI; run(`$(mpiexec()) -n 2 $(Base.julia_cmd()) --threads=1 --startup-file=no --project examples/classic_scheme.jl`)'
+```
 
 The 5D distribution is never transformed as a whole. Its canonical pencil is
 distributed in `vz` and keeps complete `(x,y)` planes for spatial advection;
@@ -216,6 +340,22 @@ projected at initialization, then its residual is reported by diagnostics but
 is not guaranteed to remain zero. `B` is initialized to zero unless a uniform
 triple is supplied with `magnetic=(Bx,By,Bz)`. All ranks must call initialization,
 stepping, and diagnostics collectively in matching order.
+
+For magnetic rotation in the `(vx,vy)` plane, select
+`velocity_advection!(vm, dt; method=:semi_lagrangian_2d)`. It traces the frozen
+`(Ex,Ey,Bz)` characteristic with a symmetric half-electric-kick / exact-rotation /
+half-electric-kick map, second-order in time for combined fields, and evaluates
+a genuine periodic 2D cubic spline in `(vx,vy)` for each spatial point and `vz`
+slice. The rotation direction and electric kicks follow the documented electron
+convention `dv/dt = -(E + v cross B)`; the original Fortran 2D2V formula uses
+the opposite rotation sign. The `Bx`, `By`, and `Ez` terms remain in a symmetric
+composition of 1D velocity kicks; the default `:semi_lagrangian` method remains
+the original fully split update. The 2D interpolation is rank-local after the
+existing velocity-layout redistribution, but cubic interpolation is not exactly
+mass-preserving and periodic velocity boundaries still represent a truncated,
+wrapped domain.
+`step!` and `advance!` accept the same choice through the `velocity_method`
+keyword.
 
 ## Transport methods
 

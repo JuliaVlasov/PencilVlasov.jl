@@ -1,9 +1,11 @@
 using PencilVlasov
 using MPI
+using Plots
+using DispersionRelations
 
 MPI.Init()
 comm = MPI.COMM_WORLD
-mesh = Mesh(24, 20, 40, 36; vx=(-7, 7), vy=(-7, 7))
+mesh = Mesh(32, 32, 64, 64; vx=(-7, 7), vy=(-7, 7))
 solver = Vlasov(mesh; comm=comm)
 
 f0(x, y, vx, vy) =
@@ -15,11 +17,13 @@ initial = diagnostics(solver)
 rank = MPI.Comm_rank(comm)
 times = Float64[]
 electric_energies = Float64[]
-nsteps = 100
+nsteps = 1000
 dt = 0.05
+
 if rank == 0
     println("time,mass,kinetic_energy,electric_energy,total_energy,velocity_boundary_ratio")
 end
+
 for step in 0:nsteps
     step == 0 || step!(solver, dt)
     d = diagnostics(solver)
@@ -33,19 +37,18 @@ for step in 0:nsteps
         end
     end
 end
+
 final = diagnostics(solver)
+
 if rank == 0
-    prefix = joinpath(@__DIR__, "landau_damping")
-    csv_path = prefix * "_electric_energy.csv"
-    open(csv_path, "w") do io
-        println(io, "time,electric_energy")
-        for (t, energy) in zip(times, electric_energies)
-            println(io, "$t,$energy")
-        end
-    end
-    println("Electric-energy history: $csv_path")
     println("Relative mass drift: ", (final.mass - initial.mass) / initial.mass)
     println("Relative energy drift: ",
             (final.total_energy - initial.total_energy) / initial.total_energy)
+    plot(times, electric_energies; label = "|E|²", yaxis = :log)
+    line, ω, = fit_complex_frequency(times, electric_energies)
+    plot!(times, line, yaxis = :log, label = "$(imag(ω/2))")
+    title!("α = 0.01, k = 0.5")
+    png("results_vlasov_poisson")
 end
+
 MPI.Finalize()

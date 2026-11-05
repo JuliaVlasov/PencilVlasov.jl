@@ -19,6 +19,101 @@ maxwellian3(vx, vy, vz) = exp(-(vx^2 + vy^2 + vz^2) / 2) / (2π)^(3 / 2)
     for (local_i, i) in enumerate(xrange)
         electric[local_i, :] .= cos(m.x[i] / 2)
     end
+
+    @testset "Coupled 2D velocity semi-Lagrangian advection" begin
+        mesh = Mesh3V(4, 5, 25, 25, 4; vx=(-6, 6), vy=(-6, 6), vz=(-2, 2))
+        period = mesh.vxmax - mesh.vxmin
+        periodic_gaussian(x, center, width) =
+            sum(exp(-((x - center + k * period)^2) / (2width^2)) for k in -1:1)
+        profile(vx, vy, vz) = periodic_gaussian(vx, 1.1, 0.9) *
+            periodic_gaussian(vy, -0.8, 1.1) * (1 + 0.05cos(2π * (vz + 2) / 4))
+        density = sum(profile(vx, vy, vz) for vx in mesh.vx, vy in mesh.vy,
+                      vz in mesh.vz) * mesh.dvx * mesh.dvy * mesh.dvz
+        solver() = VlasovMaxwell(mesh; background_density=density)
+
+        function initialize_transport!(s; electric=(0.0, 0.0, 0.0),
+                                       magnetic=(0.0, 0.0, 0.0))
+            initialize!(s, (x, y, vx, vy, vz) -> profile(vx, vy, vz))
+            for i in 1:3
+                fill!(s.E[i], electric[i])
+                fill!(s.B[i], magnetic[i])
+            end
+            transposexv!(s)
+            s
+        end
+        function characteristic_error(s, dt, electric, bz)
+            f = global_view(s.ft)
+            err = 0.0
+            for I in CartesianIndices(f)
+                _, _, k, l, q = Tuple(I)
+                theta = bz * dt
+                c, sn = cos(theta), sin(theta)
+                if abs(theta) < 1e-4
+                    theta2 = theta^2
+                    a = 1 - theta2 / 6 + theta2^2 / 120
+                    b = theta / 2 - theta^3 / 24 + theta^5 / 720
+                else
+                    a = sin(theta) / theta
+                    b = (1 - cos(theta)) / theta
+                end
+                vxstar = c * mesh.vx[k] + sn * mesh.vy[l] +
+                         dt * (a * electric[1] + b * electric[2])
+                vystar = -sn * mesh.vx[k] + c * mesh.vy[l] +
+                         dt * (-b * electric[1] + a * electric[2])
+                vxstar = mesh.vxmin + mod(vxstar - mesh.vxmin, period)
+                vystar = mesh.vymin + mod(vystar - mesh.vymin, period)
+                err = max(err, abs(f[I] - profile(vxstar, vystar, mesh.vz[q])))
+            end
+            global_max(err)
+        end
+
+        rotation = solver()
+        initialize_transport!(rotation; magnetic=(0.0, 0.0, 0.8))
+        initial_mass = global_sum(sum(real, parent(rotation.ft)))
+        dt = 0.7
+        velocity_advection!(rotation, dt; method=:semi_lagrangian_2d)
+        rotation_error = characteristic_error(rotation, dt, (0.0, 0.0, 0.0), 0.8)
+        @test rotation_error < 2e-3
+        final_mass = global_sum(sum(real, parent(rotation.ft)))
+        @test abs(final_mass - initial_mass) / initial_mass < 2e-3
+
+        full_turn = solver()
+        initialize_transport!(full_turn; magnetic=(0.0, 0.0, 0.8))
+        before_turn = copy(parent(full_turn.ft))
+        velocity_advection!(full_turn, 2π / 0.8; method=:semi_lagrangian_2d)
+        @test global_max(maximum(abs.(parent(full_turn.ft) .- before_turn))) < 2e-12
+
+        electric = (0.35, -0.2, 0.0)
+        combined = solver()
+        initialize_transport!(combined; electric, magnetic=(0.0, 0.0, 0.8))
+        velocity_advection!(combined, 0.31; method=:semi_lagrangian_2d)
+        @test characteristic_error(combined, 0.31, electric, 0.8) < 2e-3
+
+        electric_only = solver()
+        initialize_transport!(electric_only; electric=(0.35, -0.2, 0.0))
+        velocity_advection!(electric_only, 0.31; method=:semi_lagrangian_2d)
+        @test characteristic_error(electric_only, 0.31, (0.35, -0.2, 0.0), 0.0) < 2e-3
+
+        coupled = solver()
+        split = solver()
+        initialize_transport!(coupled; magnetic=(0.0, 0.0, 0.8))
+        initialize_transport!(split; magnetic=(0.0, 0.0, 0.8))
+        velocity_advection!(coupled, 0.7; method=:semi_lagrangian_2d)
+        velocity_advection!(split, 0.7; method=:semi_lagrangian)
+        error_2d = characteristic_error(coupled, 0.7, (0.0, 0.0, 0.0), 0.8)
+        error_split = characteristic_error(split, 0.7, (0.0, 0.0, 0.0), 0.8)
+        @test error_2d < 0.6error_split
+
+        reference = VlasovMaxwell(mesh; comm=MPI.COMM_SELF, background_density=density)
+        distributed = solver()
+        initialize_transport!(reference; magnetic=(0.0, 0.0, 0.8))
+        initialize_transport!(distributed; magnetic=(0.0, 0.0, 0.8))
+        velocity_advection!(reference, 0.23; method=:semi_lagrangian_2d)
+        velocity_advection!(distributed, 0.23; method=:semi_lagrangian_2d)
+        @test global_max(maximum(abs.(parent(distributed.ft) .-
+            view(parent(reference.ft), range_local(distributed.ft)...)))) < 2e-13
+        @test_throws ArgumentError velocity_advection!(distributed, 0.1; method=:unknown)
+    end
     fill!(s.J[1], 0)
     fill!(s.J[2], 0)
     fill!(s.J[3], 0)
@@ -99,8 +194,8 @@ maxwellian3(vx, vy, vz) = exp(-(vx^2 + vy^2 + vz^2) / 2) / (2π)^(3 / 2)
                             maxwellian3(vx, vy, vz)
     initialize!(reference, f0; normalize=true)
     initialize!(distributed, f0; normalize=true)
-    advance!(reference, 0.002, 2)
-    advance!(distributed, 0.002, 2)
+    advance!(reference, 0.002, 2; velocity_method=:semi_lagrangian_2d)
+    advance!(distributed, 0.002, 2; velocity_method=:semi_lagrangian_2d)
     @test global_max(maximum(abs.(parent(distributed.fn) .-
         view(parent(reference.fn), range_local(distributed.fn)...)))) < 5e-13
     @test global_max(maximum(abs.(parent(distributed.E[1]) .-
