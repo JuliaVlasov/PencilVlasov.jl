@@ -12,5 +12,6 @@ include("poisson.jl")
 include("vlasov.jl")
 include("compute_charge.jl")
 include("maxwell.jl")
+include("vlasov3d.jl")
 
 end

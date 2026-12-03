@@ -41,4 +41,5 @@ global_sum(x) = MPI.Allreduce(x, +, COMM)
     include("test_classic_scheme.jl")
     include("test_shear_transport.jl")
     include("test_strong_landau.jl")
+    include("test_vlasov3d.jl")
 end

@@ -125,21 +125,53 @@ indicator. Change resolution, duration, output path, or timestep with
 `--nx 8 --nv 16 --final-time 1` for a quick smoke test. Only rank 0 writes the
 CSV, while all ranks participate in the computation and diagnostics.
 
-The paper proposes NuFI; this example does **not** implement NuFI. It matches
-the strong-damping initial condition, timestep, and mesh configuration using
-this package's Strang-split cubic-spline semi-Lagrangian spatial and velocity
-advections. The background density is set to the initial condition's discrete
-velocity-quadrature mean (without rescaling `f`) so the periodic Poisson
-problem is neutral. Consequently, this is a benchmark-setup comparison, not a
-reproduction of NuFI's algorithm or error results. The velocity box is finite
-and periodic for interpolation; monitor its reported boundary-tail indicator.
-Cubic interpolation is not positivity-preserving.
-
 For two MPI ranks:
 
 ```sh
 julia --startup-file=no --project -e 'using MPI; run(`$(mpiexec()) -n 2 $(Base.julia_cmd()) --threads=1 --startup-file=no --project examples/strong_landau_2d2v.jl --nx 8 --nv 16 --final-time 1 --output /tmp/strong_landau_2d2v.csv`)'
 ```
+
+### Three-dimensional two-stream benchmark
+
+`examples/two_stream_3d3v.jl` implements the Section 4.4 setup of
+[Kirchhart and Wilhelm](https://arxiv.org/abs/2301.05581), using the 6D
+distribution `f(x,y,z,u,v,w)`. The streams are in the **second** velocity
+coordinate `v` as printed in the paper:
+
+```text
+f0 = (exp(-(v-2.4)^2/2) + exp(-(v+2.4)^2/2))
+     * exp(-(u^2+w^2)/2) / (2*(2pi)^(3/2))
+     * (1 + 0.001*(cos(0.2x) + cos(0.2y) + cos(0.2z)))
+```
+
+The periodic spatial domain is `[0,10π)^3`, with velocity axes `[-10,10)`.
+The neutralizing background is the discrete velocity integral of the stated
+initial condition, with no rescaling of `f`.
+
+Defaults are the paper's lowest mesh, `8^3 x 16^3`, `dt=1/16`, and `T=50`.
+Use `--nx 16 --nv 32` or `--nx 32 --nv 64` for the other paper resolutions;
+`--final-time`, `--dt`, and `--output` are also configurable. Rank 0 writes
+the field energy `1/2 integral |E|^2 dx dy` at every step, alongside mass,
+total energy, minimum distribution, and a velocity-tail indicator.
+
+```sh
+julia --startup-file=no --project examples/two_stream_3d3v.jl --nx 4 --nv 8 --final-time 0.125 --output /tmp/two_stream.csv
+julia --startup-file=no --project -e 'using MPI; run(`$(mpiexec()) -n 2 $(Base.julia_cmd()) --threads=1 --startup-file=no --project examples/two_stream_3d3v.jl --nx 4 --nv 8 --final-time 0.125 --output /tmp/two_stream_mpi.csv`)'
+```
+
+The solver uses periodic FastInterpolations cubic-spline transport, Strang
+splitting, and a distributed PencilFFTs 3D Poisson solve; **it is not NuFI**.
+The 6D distribution is redistributed by PencilArrays between a `vz`-distributed
+spatial-transport slab and a `z`-distributed velocity-transport slab. Fields
+are distributed in `z`; neither the distribution nor the full field is gathered.
+The slab topology supports at most `min(nx,ny,nz,nvz)` ranks. It keeps two
+real-valued 6D arrays: the paper's largest `32^3 x 64^3` grid needs at least
+137.4 GB (128 GiB) for those arrays alone, before communication and field
+workspaces. Runtime and memory are substantial even at lower resolutions.
+This full-grid method does not share NuFI's positivity or conservation
+guarantees; cubic interpolation may become negative and finite periodic
+velocity wrapping requires monitoring boundary tails. Initial velocity
+quadrature can have significant error on coarse meshes.
 
 ## Numerical method and layout
 
