@@ -105,6 +105,42 @@ All initialization, stepping, density/field solves and diagnostics must be
 called on **every rank**, in the same order, with the same mesh and time steps.
 Print or write rank-local output only after collective operations return.
 
+### Strong Landau damping 2D2V benchmark
+
+Run `julia --startup-file=no --project examples/strong_landau_2d2v.jl` to use
+the benchmark setup from Section 4.3 of Kirchhart and Wilhelm,
+["The Numerical Flow Iteration for the Vlasov-Poisson equation"](https://arxiv.org/abs/2301.05581).
+The initial condition is
+`f0 = exp(-(vx^2 + vy^2)/2) * (1 + 0.5*(cos(x/2) + cos(y/2))) / (2pi)`,
+on periodic `[0,4pi)^2` in space and `[-10,10]^2` in velocity. The default mesh
+is `32x32x128x128`, the lowest resolution in the paper's electric-energy
+comparison; paper resolutions are `(Nx,Nv) = (32,128), (64,256), (128,512)`.
+The timestep is `1/16` and the run ends at `t=50`. For its relative-error
+figure, the paper uses a reference with `(Nx,Nv)=(256,1024)` and `dt=1/32`.
+The script writes the paper's plotted observable,
+`1/2 integral (Ex^2 + Ey^2) dx dy`, to a CSV at
+every step, along with mass, total energy, and a velocity-boundary-tail
+indicator. Change resolution, duration, output path, or timestep with
+`--nx`, `--nv`, `--final-time`, `--output`, and `--dt`; for example, use
+`--nx 8 --nv 16 --final-time 1` for a quick smoke test. Only rank 0 writes the
+CSV, while all ranks participate in the computation and diagnostics.
+
+The paper proposes NuFI; this example does **not** implement NuFI. It matches
+the strong-damping initial condition, timestep, and mesh configuration using
+this package's Strang-split cubic-spline semi-Lagrangian spatial and velocity
+advections. The background density is set to the initial condition's discrete
+velocity-quadrature mean (without rescaling `f`) so the periodic Poisson
+problem is neutral. Consequently, this is a benchmark-setup comparison, not a
+reproduction of NuFI's algorithm or error results. The velocity box is finite
+and periodic for interpolation; monitor its reported boundary-tail indicator.
+Cubic interpolation is not positivity-preserving.
+
+For two MPI ranks:
+
+```sh
+julia --startup-file=no --project -e 'using MPI; run(`$(mpiexec()) -n 2 $(Base.julia_cmd()) --threads=1 --startup-file=no --project examples/strong_landau_2d2v.jl --nx 8 --nv 16 --final-time 1 --output /tmp/strong_landau_2d2v.csv`)'
+```
+
 ## Numerical method and layout
 
 Each Strang step performs:
