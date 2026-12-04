@@ -94,7 +94,7 @@ function run_strong_landau(args=ARGS; comm=MPI.COMM_WORLD)
                 println(io, join(row, ','))
             end
         end
-        println("Benchmark: strong Landau damping, 2D2V cubic semi-Lagrangian (not NuFI)")
+        println("Benchmark: strong Landau damping, 2D2V cubic semi-Lagrangian")
         println("Nx=Ny=$(config.nx), Nvx=Nvy=$(config.nv), " *
                 "dt=$(config.dt), T=$(config.final_time)")
         println("velocity box=[-$STRONG_LANDAU_VMAX,$STRONG_LANDAU_VMAX]^2; " *

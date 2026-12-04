@@ -78,7 +78,7 @@ function run_two_stream(args=ARGS; comm=MPI.COMM_WORLD)
                 println(io, join(row, ','))
             end
         end
-        println("3D3V two-stream: cubic semi-Lagrangian, not NuFI; L=$L")
+        println("3D3V two-stream: cubic semi-Lagrangian; L=$L")
         println("nx=$(options.nx), nv=$(options.nv), dt=$(options.dt), T=$(options.final_time)")
         println("discrete neutralizing background=$background; CSV: $(abspath(options.output))")
     end

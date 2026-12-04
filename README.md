@@ -160,7 +160,7 @@ julia --startup-file=no --project -e 'using MPI; run(`$(mpiexec()) -n 2 $(Base.j
 ```
 
 The solver uses periodic FastInterpolations cubic-spline transport, Strang
-splitting, and a distributed PencilFFTs 3D Poisson solve; **it is not NuFI**.
+splitting, and a distributed PencilFFTs 3D Poisson solve.
 The 6D distribution is redistributed by PencilArrays between a `vz`-distributed
 spatial-transport slab and a `z`-distributed velocity-transport slab. Fields
 are distributed in `z`; neither the distribution nor the full field is gathered.
@@ -168,10 +168,9 @@ The slab topology supports at most `min(nx,ny,nz,nvz)` ranks. It keeps two
 real-valued 6D arrays: the paper's largest `32^3 x 64^3` grid needs at least
 137.4 GB (128 GiB) for those arrays alone, before communication and field
 workspaces. Runtime and memory are substantial even at lower resolutions.
-This full-grid method does not share NuFI's positivity or conservation
-guarantees; cubic interpolation may become negative and finite periodic
-velocity wrapping requires monitoring boundary tails. Initial velocity
-quadrature can have significant error on coarse meshes.
+Cubic interpolation may become negative, and finite periodic velocity wrapping
+requires monitoring boundary tails. Initial velocity quadrature can have
+significant error on coarse meshes.
 
 ## Numerical method and layout
 
